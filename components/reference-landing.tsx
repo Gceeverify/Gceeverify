@@ -1132,7 +1132,7 @@ export function ReferenceLanding() {
         <div className="ref-container ref-footer-grid" data-reveal="up">
           <div className="ref-footer-brand"><Brand inverse /><p>Fast, reliable and seamless digital services.</p><div><button type="button" aria-label="Instagram"><Camera /></button><button type="button" aria-label="YouTube"><Play /></button></div></div>
           <div><h3>Services</h3><Link href="/boost">Social boost</Link><Link href="/numbers">Virtual numbers</Link><Link href="/logs">Digital accounts</Link></div>
-          <div><h3>Company</h3><a href="#how-it-works">About</a><a href="#faq">Support</a><Link href="/login">Dashboard</Link></div>
+          <div><h3>Company</h3><a href="#how-it-works">About</a><a href="#faq">Support</a><Link href="/login">Dashboard</Link><Link href="/terms">Terms</Link><Link href="/privacy">Privacy</Link></div>
           <div><h3>Why us</h3><span><ShieldCheck /> Secure</span><span><Clock3 /> Always on</span><span><Gauge /> Fast delivery</span></div>
         </div>
         <div className="ref-footer-bottom ref-container"><span>© 2026 Gceeverify</span><span>Digital access, simplified.</span></div>

@@ -367,8 +367,8 @@ export function LegacyLanding({ onEnter }: { onEnter: () => void }) {
         <Logo />
         <p>© 2026 Gceeverify. Digital access, simplified.</p>
         <div>
-          <button type="button">Terms</button>
-          <button type="button">Privacy</button>
+          <Link href="/terms">Terms</Link>
+          <Link href="/privacy">Privacy</Link>
           <button type="button">Support</button>
         </div>
       </footer>

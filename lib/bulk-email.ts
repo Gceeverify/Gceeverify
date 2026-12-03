@@ -1,5 +1,6 @@
 import 'server-only';
 
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import nodemailer from 'nodemailer';
@@ -15,7 +16,12 @@ type EmailContent = {
   message: string;
 };
 
-const GMAIL_SEND_BATCH_SIZE = 5;
+// Gmail is the no-DNS fallback. Send like an order notification: one private
+// message per recipient, with a short pause between submissions instead of a
+// burst that resembles a bulk-mail blast.
+const GMAIL_SEND_BATCH_SIZE = 1;
+const GMAIL_SEND_DELAY_MS = 350;
+const RESEND_BATCH_SIZE = 100;
 const EMAIL_LOGO_CID = 'gceeverify-logo';
 let emailLogoContentPromise: Promise<Buffer> | undefined;
 
@@ -39,11 +45,30 @@ function emailConfiguration() {
   const gmailClientId = process.env.GMAIL_CLIENT_ID?.trim();
   const gmailClientSecret = process.env.GMAIL_CLIENT_SECRET?.trim();
   const gmailRefreshToken = process.env.GMAIL_REFRESH_TOKEN?.trim();
+  const resendApiKey = process.env.RESEND_API_KEY?.trim();
   const user = process.env.SMTP_USER?.trim();
   const password = process.env.SMTP_APP_PASSWORD?.replace(/\s+/g, '');
   const fromAddress = process.env.EMAIL_FROM_ADDRESS?.trim() || user;
   const fromName = process.env.EMAIL_FROM_NAME?.trim() || 'Gceeverify Support';
+  const replyToAddress =
+    process.env.EMAIL_REPLY_TO_ADDRESS?.trim() || fromAddress;
   const gmailApiValues = [gmailClientId, gmailClientSecret, gmailRefreshToken];
+
+  if (resendApiKey) {
+    if (!fromAddress) {
+      throw new Error(
+        'Transactional email setup is missing EMAIL_FROM_ADDRESS.',
+      );
+    }
+
+    return {
+      provider: 'resend' as const,
+      apiKey: resendApiKey,
+      fromAddress,
+      fromName,
+      replyToAddress,
+    };
+  }
 
   if (gmailApiValues.some(Boolean)) {
     if (!gmailApiValues.every(Boolean)) {
@@ -64,6 +89,7 @@ function emailConfiguration() {
       refreshToken: gmailRefreshToken!,
       fromAddress,
       fromName,
+      replyToAddress,
     };
   }
 
@@ -73,6 +99,7 @@ function emailConfiguration() {
       user,
       password,
       fromName,
+      replyToAddress,
     };
   }
 
@@ -115,6 +142,7 @@ function messageHtml(
   recipient: BulkEmailRecipient,
   subject: string,
   message: string,
+  logoSource: string | null = `cid:${EMAIL_LOGO_CID}`,
 ) {
   const paragraphs = escapeHtml(personalizedMessage(recipient, message))
     .split(/\n{2,}/)
@@ -124,7 +152,9 @@ function messageHtml(
     )
     .join('');
   const siteUrl = publicSiteUrl();
-  const brand = `<img src="cid:${EMAIL_LOGO_CID}" width="48" height="48" alt="Gceeverify" style="display:block;width:48px;height:48px;border:0;object-fit:contain">`;
+  const brand = logoSource
+    ? `<img src="${escapeHtml(logoSource)}" width="48" height="48" alt="Gceeverify" style="display:block;width:48px;height:48px;border:0;object-fit:contain">`
+    : '<span style="display:block;color:#61ee65;font-size:30px;font-weight:900;line-height:48px">G</span>';
   const dashboardButton = siteUrl
     ? `<table role="presentation" cellspacing="0" cellpadding="0" style="margin-top:24px"><tr><td style="border-radius:999px;background:#61ee65"><a href="${escapeHtml(siteUrl)}" style="display:inline-block;padding:13px 22px;color:#102314;font-size:13px;font-weight:800;text-decoration:none">Open Gceeverify</a></td></tr></table>`
     : '';
@@ -167,16 +197,22 @@ function errorMessage(error: unknown) {
     : 'Unknown email provider error.';
 }
 
+function wait(milliseconds: number) {
+  return new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
+}
+
 async function responseError(response: Response, fallback: string) {
   try {
     const body = (await response.json()) as {
       error?: { message?: unknown } | string;
       error_description?: unknown;
+      message?: unknown;
     };
     if (typeof body.error_description === 'string')
       return body.error_description;
     if (typeof body.error === 'string') return body.error;
     if (typeof body.error?.message === 'string') return body.error.message;
+    if (typeof body.message === 'string') return body.message;
   } catch {
     // Use the status-based fallback when the provider did not return JSON.
   }
@@ -217,6 +253,91 @@ async function gmailAccessToken(
   return body.access_token;
 }
 
+function resendIdempotencyKey(content: EmailContent, batchIndex: number) {
+  const digest = createHash('sha256')
+    .update(content.subject)
+    .update('\n')
+    .update(content.message)
+    .update('\n')
+    .update(
+      content.recipients
+        .slice(batchIndex, batchIndex + RESEND_BATCH_SIZE)
+        .map((recipient) => recipient.email.toLowerCase())
+        .join(','),
+    )
+    .digest('hex');
+  return `gceeverify-campaign/${digest}`;
+}
+
+async function sendWithResend(
+  content: EmailContent,
+  config: Extract<
+    ReturnType<typeof emailConfiguration>,
+    { provider: 'resend' }
+  >,
+) {
+  let sent = 0;
+  let failed = 0;
+  let failureMessage = '';
+  const deliveredEmails: string[] = [];
+  const siteUrl = publicSiteUrl();
+  const logoSource = siteUrl ? `${siteUrl}/logo-transparent.png` : null;
+
+  for (
+    let index = 0;
+    index < content.recipients.length;
+    index += RESEND_BATCH_SIZE
+  ) {
+    const batch = content.recipients.slice(index, index + RESEND_BATCH_SIZE);
+    let response: Response;
+    try {
+      response = await fetch('https://api.resend.com/emails/batch', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${config.apiKey}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': resendIdempotencyKey(content, index),
+        },
+        body: JSON.stringify(
+          batch.map((recipient) => ({
+            from: `${config.fromName} <${config.fromAddress}>`,
+            to: [recipient.email],
+            reply_to: config.replyToAddress,
+            subject: content.subject,
+            text: personalizedMessage(recipient, content.message),
+            html: messageHtml(
+              recipient,
+              content.subject,
+              content.message,
+              logoSource,
+            ),
+          })),
+        ),
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch (error) {
+      failed += batch.length;
+      failureMessage ||= `The transactional email provider could not be reached: ${errorMessage(error)}`;
+      continue;
+    }
+
+    if (response.ok) {
+      sent += batch.length;
+      deliveredEmails.push(...batch.map((recipient) => recipient.email));
+      continue;
+    }
+
+    failed += batch.length;
+    failureMessage ||= `The transactional email provider rejected a batch: ${await responseError(
+      response,
+      `HTTP ${response.status}`,
+    )}`;
+  }
+
+  if (!sent && failureMessage) throw new Error(failureMessage);
+  return { sent, failed, failureMessage, deliveredEmails };
+}
+
 async function gmailRawMessage({
   recipient,
   content,
@@ -236,7 +357,7 @@ async function gmailRawMessage({
   });
   const result = await composer.sendMail({
     from: { name: config.fromName, address: config.fromAddress },
-    replyTo: config.fromAddress,
+    replyTo: config.replyToAddress,
     to: { name: recipient.name, address: recipient.email },
     subject: content.subject,
     text: personalizedMessage(recipient, content.message),
@@ -308,6 +429,10 @@ async function sendWithGmailApi(
         failureMessage ||= `Gmail API could not send an email: ${errorMessage(result.reason)}`;
       }
     }
+
+    if (index + GMAIL_SEND_BATCH_SIZE < content.recipients.length) {
+      await wait(GMAIL_SEND_DELAY_MS);
+    }
   }
 
   if (!sent && failureMessage) throw new Error(failureMessage);
@@ -365,7 +490,7 @@ async function sendWithSmtp(
         batch.map((recipient) =>
           transporter.sendMail({
             from: { name: config.fromName, address: config.user },
-            replyTo: config.user,
+            replyTo: config.replyToAddress,
             to: { name: recipient.name, address: recipient.email },
             subject: content.subject,
             text: personalizedMessage(recipient, content.message),
@@ -393,7 +518,7 @@ async function sendWithSmtp(
 
 export async function sendBulkEmail(content: EmailContent) {
   const config = emailConfiguration();
-  return config.provider === 'gmail-api'
-    ? sendWithGmailApi(content, config)
-    : sendWithSmtp(content, config);
+  if (config.provider === 'resend') return sendWithResend(content, config);
+  if (config.provider === 'gmail-api') return sendWithGmailApi(content, config);
+  return sendWithSmtp(content, config);
 }

@@ -253,7 +253,7 @@ export async function sendTestEmailToAdmin(
     const { subject, message } = emailContent(formData);
     const result = await sendBulkEmail({
       recipients: [{ email, name: recipientName(user) }],
-      subject: `[Test] ${subject}`,
+      subject,
       message,
     });
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useActionState, useEffect, useRef } from 'react';
+import { useActionState } from 'react';
 import {
   CheckCircle2,
   LoaderCircle,
@@ -36,13 +36,7 @@ export function BulkEmailComposer({
     sendTestEmailToAdmin,
     initialState,
   );
-  const formRef = useRef<HTMLFormElement>(null);
   const submitting = pending || testPending;
-
-  useEffect(() => {
-    if (state.status === 'success' && state.failed === 0)
-      formRef.current?.reset();
-  }, [state.failed, state.status]);
 
   return (
     <section
@@ -66,37 +60,45 @@ export function BulkEmailComposer({
         </div>
       </div>
 
-      <form ref={formRef} action={formAction} className={styles.emailForm}>
-        <label>
+      <form
+        action={formAction}
+        className={styles.emailForm}
+        aria-busy={submitting}
+      >
+        <label htmlFor="bulk-email-subject">
           <span>Subject</span>
           <input
+            id="bulk-email-subject"
             name="subject"
             type="text"
             required
             minLength={1}
             maxLength={150}
             placeholder="Important update from Gceeverify"
-            disabled={submitting}
+            autoComplete="off"
           />
         </label>
-        <label>
+        <label htmlFor="bulk-email-message">
           <span>Message</span>
           <textarea
+            id="bulk-email-message"
             name="message"
             required
             minLength={1}
             maxLength={10_000}
             rows={8}
             placeholder="Write the message every user should receive. The greeting is added automatically..."
-            disabled={submitting}
           />
         </label>
-        <label className={styles.emailConfirmation}>
+        <label
+          className={styles.emailConfirmation}
+          htmlFor="bulk-email-confirmed"
+        >
           <input
+            id="bulk-email-confirmed"
             name="confirmed"
             type="checkbox"
             required
-            disabled={submitting}
           />
           <span>
             I have reviewed this message and want to send the next batch of up
@@ -141,7 +143,8 @@ export function BulkEmailComposer({
 
         <div className={styles.emailSubmitRow}>
           <small>
-            Test first. Broadcast batches are private and tracked per user.
+            Test first. Every recipient gets a private, individually addressed
+            message; addresses are never grouped or exposed.
           </small>
           <div className={styles.emailButtons}>
             <button

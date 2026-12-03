@@ -452,7 +452,14 @@
 }
 
 .emailForm {
+  position: relative;
+  z-index: 1;
   gap: 15px;
+}
+
+.emailForm > label {
+  position: relative;
+  z-index: 1;
 }
 
 .emailForm label > span {
@@ -463,6 +470,8 @@
 
 .emailForm input[type='text'],
 .emailForm textarea {
+  position: relative;
+  z-index: 1;
   width: 100%;
   border: 1px solid var(--admin-line);
   border-radius: 11px;
@@ -471,16 +480,19 @@
   background: var(--admin-panel-soft);
   font: inherit;
   font-size: 12px;
+  pointer-events: auto;
 }
 
 .emailForm input[type='text'] {
   min-height: 44px;
   padding: 0 13px;
+  cursor: text;
 }
 
 .emailForm textarea {
   min-height: 150px;
   padding: 13px;
+  cursor: text;
   resize: vertical;
   line-height: 1.6;
 }
