@@ -48,7 +48,8 @@ function emailConfiguration() {
   const resendApiKey = process.env.RESEND_API_KEY?.trim();
   const user = process.env.SMTP_USER?.trim();
   const password = process.env.SMTP_APP_PASSWORD?.replace(/\s+/g, '');
-  const fromAddress = process.env.EMAIL_FROM_ADDRESS?.trim() || user;
+  const configuredFromAddress = process.env.EMAIL_FROM_ADDRESS?.trim();
+  const fromAddress = configuredFromAddress || user;
   const fromName = process.env.EMAIL_FROM_NAME?.trim() || 'Gceeverify Support';
   const replyToAddress =
     process.env.EMAIL_REPLY_TO_ADDRESS?.trim() || fromAddress;
@@ -76,10 +77,8 @@ function emailConfiguration() {
         'Gmail API setup is incomplete. Add GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, and GMAIL_REFRESH_TOKEN.',
       );
     }
-    if (!fromAddress) {
-      throw new Error(
-        'Gmail API setup is missing EMAIL_FROM_ADDRESS or SMTP_USER.',
-      );
+    if (!configuredFromAddress) {
+      throw new Error('Gmail API setup is missing EMAIL_FROM_ADDRESS.');
     }
 
     return {
@@ -87,7 +86,7 @@ function emailConfiguration() {
       clientId: gmailClientId!,
       clientSecret: gmailClientSecret!,
       refreshToken: gmailRefreshToken!,
-      fromAddress,
+      fromAddress: configuredFromAddress,
       fromName,
       replyToAddress,
     };
@@ -219,36 +218,77 @@ async function responseError(response: Response, fallback: string) {
   return fallback;
 }
 
+function logGmailAuthenticationError(
+  event:
+    | 'token-refresh-network'
+    | 'token-refresh-rejected'
+    | 'token-response-invalid'
+    | 'send-authorization-rejected',
+  details: { status?: number; errorName?: string } = {},
+) {
+  // Keep OAuth credentials, tokens, provider response bodies, and recipient
+  // details out of logs. These fixed fields are enough to diagnose the phase.
+  console.error('[email:gmail-api] Authentication failure', {
+    event,
+    ...details,
+  });
+}
+
 async function gmailAccessToken(
   config: Extract<
     ReturnType<typeof emailConfiguration>,
     { provider: 'gmail-api' }
   >,
 ) {
-  const response = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: config.clientId,
-      client_secret: config.clientSecret,
-      refresh_token: config.refreshToken,
-      grant_type: 'refresh_token',
-    }),
-    signal: AbortSignal.timeout(15_000),
-  });
-
-  if (!response.ok) {
+  let response: Response;
+  try {
+    response = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: config.clientId,
+        client_secret: config.clientSecret,
+        refresh_token: config.refreshToken,
+        grant_type: 'refresh_token',
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (error) {
+    logGmailAuthenticationError('token-refresh-network', {
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    });
     throw new Error(
-      await responseError(
-        response,
-        `Google OAuth rejected the token request (${response.status}).`,
-      ),
+      'Gmail authentication could not reach Google OAuth. Try again shortly.',
     );
   }
 
-  const body = (await response.json()) as { access_token?: unknown };
+  if (!response.ok) {
+    logGmailAuthenticationError('token-refresh-rejected', {
+      status: response.status,
+    });
+    throw new Error(
+      'Gmail authentication failed. Check the Gmail OAuth credentials and refresh token in the server environment.',
+    );
+  }
+
+  let body: { access_token?: unknown };
+  try {
+    body = (await response.json()) as { access_token?: unknown };
+  } catch {
+    logGmailAuthenticationError('token-response-invalid', {
+      status: response.status,
+    });
+    throw new Error(
+      'Gmail authentication failed because Google returned an invalid token response.',
+    );
+  }
   if (typeof body.access_token !== 'string' || !body.access_token) {
-    throw new Error('Google OAuth did not return an access token.');
+    logGmailAuthenticationError('token-response-invalid', {
+      status: response.status,
+    });
+    throw new Error(
+      'Gmail authentication failed because Google did not return an access token.',
+    );
   }
   return body.access_token;
 }
@@ -378,7 +418,7 @@ async function sendWithGmailApi(
     { provider: 'gmail-api' }
   >,
 ) {
-  const accessToken = await gmailAccessToken(config);
+  let accessToken = await gmailAccessToken(config);
   let sent = 0;
   let failed = 0;
   let failureMessage = '';
@@ -396,7 +436,7 @@ async function sendWithGmailApi(
     const results = await Promise.allSettled(
       batch.map(async (recipient) => {
         const raw = await gmailRawMessage({ recipient, content, config });
-        const response = await fetch(
+        let response = await fetch(
           'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
           {
             method: 'POST',
@@ -408,6 +448,35 @@ async function sendWithGmailApi(
             signal: AbortSignal.timeout(20_000),
           },
         );
+
+        // A send operation normally finishes well within an access token's
+        // lifetime. A 401 means Google rejected the request before accepting
+        // the message, so refresh once and retry the same submission.
+        if (response.status === 401) {
+          await response.body?.cancel();
+          accessToken = await gmailAccessToken(config);
+          response = await fetch(
+            'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ raw }),
+              signal: AbortSignal.timeout(20_000),
+            },
+          );
+        }
+
+        if (response.status === 401 || response.status === 403) {
+          logGmailAuthenticationError('send-authorization-rejected', {
+            status: response.status,
+          });
+          throw new Error(
+            'Gmail authorization rejected the send request. Verify the gmail.send scope and the sender address permission.',
+          );
+        }
 
         if (!response.ok) {
           throw new Error(
